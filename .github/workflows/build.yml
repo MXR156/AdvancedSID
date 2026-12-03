@@ -1,62 +1,110 @@
 name: Build
 
-# Builds and tests on every push / PR (the EXE is under the run's "Artifacts").
-# Release builds - the EXE is attached to the GitHub release when:
-#   - a release is published on the website (with a new or existing tag), or
-#   - a tag like v0.2.0 or 0.2.0 is pushed (a release is created if there isn't one), or
-#   - this workflow is run by hand (Actions > Build > Run workflow) with a release tag.
+# CI (every push to a branch, every pull request, or "Run workflow" with no tag):
+#   compiles the solution and runs the unit tests. Nothing is uploaded, so CI uses no
+#   GitHub Actions artifact storage.
+#
+# Release (only when a version tag is created, or when run by hand with a tag):
+#   builds and tests the tagged code, stamps the EXE with the tag's version and attaches
+#   AdvancedSID.exe to that GitHub release (creating the release if it doesn't exist yet).
+#   GitHub Releases is the only place the EXE is stored.
+#   - Website: Releases > Draft a new release > create a tag such as v1.2.3 > Publish.
+#     Publishing creates the tag, which starts this workflow.
+#   - Command line: git tag v1.2.3 && git push origin v1.2.3
+#   - Existing release with no EXE: Actions > Build > Run workflow > enter its tag.
+#
+# There is no Docker build in this project, so no Docker build records are produced.
 
 on:
   push:
     branches: ["**"]
-    tags: ["v*", "[0-9]*"]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+      - "[0-9]+.[0-9]+.[0-9]+*"
   pull_request:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing tag/release to build and attach the EXE to (e.g. 0.1.0). Leave empty for a normal build."
+        description: "Tag of an existing release to build and attach the EXE to (e.g. v1.2.3). Leave empty to just build and test."
         required: false
         default: ""
 
+# Least privilege by default; only the release job can write.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: build-${{ inputs.release_tag || github.event.release.tag_name || github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ inputs.release_tag || github.ref }}
+  # Superseded CI runs on the same branch are cancelled; release runs are never cancelled.
+  cancel-in-progress: ${{ github.ref_type != 'tag' && !inputs.release_tag }}
 
 env:
-  RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
 
 jobs:
-  build:
+  test:
+    name: Build and test
+    if: github.ref_type != 'tag' && !inputs.release_tag
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG || github.ref }}
 
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
 
+      - name: Build
+        run: dotnet build AdvancedSID.sln -c Release
+
       - name: Test
-        run: dotnet test tests/AdvancedSID.Core.Tests -c Release
+        run: dotnet test tests/AdvancedSID.Core.Tests -c Release --no-build
+
+  release:
+    name: Release ${{ inputs.release_tag || github.ref_name }}
+    if: github.ref_type == 'tag' || inputs.release_tag
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Work out version from tag
+        id: version
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = $tag -replace '^[vV]', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Tag '$tag' is not a version tag like v1.2.3 or 1.2.3."
+          }
+
+          [xml]$proj = Get-Content src/AdvancedSID/AdvancedSID.csproj
+          $projVersion = @($proj.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ })[0]
+          if ($projVersion -ne $version) {
+            Write-Host "::warning::Tag $tag doesn't match <Version>$projVersion</Version> in src/AdvancedSID/AdvancedSID.csproj. The EXE is stamped with $version (from the tag); update the project file to keep them in step."
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing $tag as version $version"
+
+      - name: Test
+        run: dotnet test tests/AdvancedSID.Core.Tests -c Release -p:Version=${{ steps.version.outputs.version }}
 
       - name: Publish single-file EXE
-        run: dotnet publish src/AdvancedSID/AdvancedSID.csproj -c Release -r win-x64 -o publish
+        run: dotnet publish src/AdvancedSID/AdvancedSID.csproj -c Release -r win-x64 -o publish -p:Version=${{ steps.version.outputs.version }}
 
-      - name: Upload EXE
-        uses: actions/upload-artifact@v4
-        with:
-          name: AdvancedSID
-          path: publish/AdvancedSID.exe
-
-      - name: Attach to release ${{ env.RELEASE_TAG }}
-        if: env.RELEASE_TAG != ''
+      - name: Attach EXE to release ${{ env.RELEASE_TAG }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: publish/AdvancedSID.exe
+          fail_on_unmatched_files: true

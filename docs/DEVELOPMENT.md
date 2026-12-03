@@ -5,11 +5,17 @@
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on Windows.
 
 ```powershell
-.\build.ps1              # runs the unit tests, then builds publish\AdvancedSID.exe
-.\build.ps1 -SkipTests   # build only
+.\build.ps1                          # runs the unit tests, then builds publish\AdvancedSID.exe
+.\build.ps1 -SkipTests               # build only
+.\build.ps1 -Package                 # also creates dist\AdvancedSID-<version>-win-x64.zip + .sha256
+.\build.ps1 -Package -Version 1.2.3  # stamp a specific version (default: <Version> in the .csproj)
 ```
 
 The output is a single self-contained EXE (~50 MB) that runs without .NET installed.
+`publish\`, `dist\`, `bin\` and `obj\` are ignored by Git, so build output is never committed.
+
+If PowerShell blocks the script, run it once with
+`powershell -ExecutionPolicy Bypass -File .\build.ps1`.
 
 ## Project layout
 
@@ -23,17 +29,22 @@ tools/                   test data generator
 
 ## Releases
 
-The **Build** workflow runs on every push and pull request, and the EXE can be downloaded
-from the run's *Artifacts*. The EXE is attached to a GitHub release automatically (in about
-2 minutes) when:
+The **Build** workflow compiles and tests every push and pull request. CI runs upload
+nothing, so they use no GitHub Actions storage. To get an EXE for testing, build it locally
+with `.\build.ps1`.
+
+GitHub Releases is the only place the EXE is published. The workflow builds, tests and
+attaches `AdvancedSID.exe` to a release (in about 3 minutes) only when:
 
 - a release is published on the website (*Releases > Draft a new release*, create a tag such as `v0.2.0`), or
-- a tag is pushed: `git tag v0.2.0` then `git push origin v0.2.0`.
+- a tag is pushed: `git tag v0.2.0` then `git push origin v0.2.0`, or
+- it is run by hand: *Actions > Build > Run workflow*, entering the tag of an existing
+  release (use this if a release is missing its EXE).
 
-If a release is missing its EXE, go to *Actions > Build > Run workflow* and enter the release's tag.
-
-Before tagging, update `<Version>` in `src/AdvancedSID/AdvancedSID.csproj` to match. It is
-shown in the window title and the EXE's file properties.
+Tags must look like `v1.2.3` or `1.2.3` (a suffix such as `v1.2.3-beta.1` is allowed).
+The EXE is stamped with the version from the tag. Before tagging, update `<Version>` in
+`src/AdvancedSID/AdvancedSID.csproj` to match. The workflow warns if they differ. The
+version is shown in the window title and in the EXE's file properties.
 
 ## Test data
 

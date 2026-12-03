@@ -482,4 +482,12 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# --- AdvancedSID build output (never commit compiled binaries or packages) ---
+# Local builds: build.ps1 writes the EXE to publish\ and packages to dist\.
+# Release EXEs live on GitHub Releases, not in the repository.
 publish/
+dist/
+*.exe
+*.zip
+*.sha256
