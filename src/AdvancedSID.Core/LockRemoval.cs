@@ -41,7 +41,6 @@ public static class LockRemoval
     /// <summary>Asks each server named in the locks whether the user is logged on there.</summary>
     public static IReadOnlyList<ServerCheck> CheckServers(IEnumerable<LockTarget> targets, UserRecord user, Func<string, SessionQueryResult> query)
     {
-        var names = UserNames(user);
         var checks = new List<ServerCheck>();
         var servers = targets
             .Select(t => t.File.Lock?.Server)
@@ -72,7 +71,7 @@ public static class LockRemoval
                 continue;
             }
 
-            var sessions = result.Sessions.Where(s => names.Contains(s.UserName)).ToList();
+            var sessions = result.Sessions.Where(s => SessionHosts.IsUser(user, s)).ToList();
             checks.Add(sessions.Count > 0
                 ? new ServerCheck(server, ServerCheckStatus.LoggedOn, string.Join(", ", sessions.Select(s => $"session {s.SessionId} ({s.State})")))
                 : new ServerCheck(server, ServerCheckStatus.NotLoggedOn, "No session for this user."));
@@ -216,17 +215,19 @@ public static class LockRemoval
         File.AppendAllText(logPath, sb.ToString());
     }
 
-    /// <summary>Names the user could appear under in a session list.</summary>
-    private static HashSet<string> UserNames(UserRecord user)
+    /// <summary>
+    /// "Logged on" checks for the configured session hosts the user has a session on, skipping
+    /// servers already covered by <paramref name="existing"/> (the servers named in the locks).
+    /// </summary>
+    public static IReadOnlyList<ServerCheck> SessionHostChecks(UserRecord user, IEnumerable<SessionHostResult> hosts, IEnumerable<ServerCheck> existing)
     {
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { user.UserName };
-        if (user.Directory.AccountName is { } account)
-        {
-            names.Add(account.Contains('\\') ? account[(account.IndexOf('\\') + 1)..] : account);
-        }
-
-        names.RemoveWhere(string.IsNullOrWhiteSpace);
-        return names;
+        var covered = existing.Where(c => c.Server is not null).Select(c => c.Server!.Split('.')[0]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return hosts
+            .Where(h => h.Result.Success && !covered.Contains(h.Server.Split('.')[0]))
+            .Select(h => (h.Server, Sessions: h.Result.Sessions.Where(s => SessionHosts.IsUser(user, s)).ToList()))
+            .Where(h => h.Sessions.Count > 0)
+            .Select(h => new ServerCheck(h.Server, ServerCheckStatus.LoggedOn, string.Join(", ", h.Sessions.Select(s => $"session {s.SessionId} ({s.State})"))))
+            .ToList();
     }
 
     private static bool SamePath(string a, string b) =>

@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
@@ -30,8 +31,21 @@ public static class RemoteSessions
         "Active", "Connected", "ConnectQuery", "Shadow", "Disconnected", "Idle", "Listen", "Reset", "Down", "Init",
     };
 
+    /// <summary>How long to wait for a host to answer before treating it as offline.</summary>
+    public static TimeSpan ReachTimeout { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Lists the user sessions on <paramref name="server"/>. Hosts that don't answer on the
+    /// SMB / RPC ports within <see cref="ReachTimeout"/> (e.g. powered off by a scaling plan) are
+    /// reported straight away instead of waiting for the much longer RPC timeout.
+    /// </summary>
     public static SessionQueryResult Query(string server)
     {
+        if (!IsReachable(server))
+        {
+            return SessionQueryResult.Failed("Not reachable (offline, or ports 445/135 blocked)");
+        }
+
         var handle = WTSOpenServer(server);
         if (handle == IntPtr.Zero)
         {
@@ -73,6 +87,27 @@ public static class RemoteSessions
         {
             WTSCloseServer(handle);
         }
+    }
+
+    private static bool IsReachable(string server)
+    {
+        foreach (var port in new[] { 445, 135 })
+        {
+            try
+            {
+                using var client = new TcpClient();
+                if (client.ConnectAsync(server, port).Wait(ReachTimeout) && client.Connected)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // DNS failure, refused... try the next port.
+            }
+        }
+
+        return false;
     }
 
     private static string? QueryString(IntPtr server, int sessionId, int infoClass)

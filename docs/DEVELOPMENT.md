@@ -67,3 +67,8 @@ SIDs are made up and show as *Orphaned* on a domain PC.
 - Only the top level of each user folder is examined, which is where FSLogix keeps the VHDX, lock and meta files.
 - SIDs are resolved with the Windows LSA (works across trusts), then LDAP / the global
   catalog for display name, enabled state and last logon.
+- Without Cloud Cache there are no `.lock` files. `DiskProbe` opens each VHD(X) read-only
+  (sharing read/write/delete) and closes it at once. A sharing violation means a session host
+  has it attached. `SessionHosts` lists the sessions on each configured host (one WTS call per
+  host, offline hosts are skipped after a 2-second TCP check) and matches them to users by
+  folder name or sAMAccountName.

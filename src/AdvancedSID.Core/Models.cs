@@ -39,6 +39,22 @@ public enum ProfileFileKind
     Other,
 }
 
+/// <summary>Whether a profile disk is held open (attached) by a server.</summary>
+public enum DiskUse
+{
+    /// <summary>The disk wasn't checked (the check is turned off, or it isn't a current disk).</summary>
+    NotChecked,
+
+    /// <summary>The disk could be opened, so nothing has it attached.</summary>
+    Free,
+
+    /// <summary>Another computer has the disk open exclusively: it is attached, so the profile is in use.</summary>
+    InUse,
+
+    /// <summary>The check failed for another reason (e.g. access denied), see <see cref="ProfileFile.UseError"/>.</summary>
+    Unknown,
+}
+
 /// <summary>A single file inside a user's container folder.</summary>
 public sealed class ProfileFile
 {
@@ -54,6 +70,12 @@ public sealed class ProfileFile
 
     /// <summary>Populated for <see cref="ProfileFileKind.Lock"/> files.</summary>
     public LockDetails? Lock { get; init; }
+
+    /// <summary>For disks: whether a server has it attached (see <see cref="DiskProbe"/>).</summary>
+    public DiskUse Use { get; init; }
+
+    /// <summary>Why <see cref="Use"/> is <see cref="DiskUse.Unknown"/>.</summary>
+    public string? UseError { get; init; }
 }
 
 /// <summary>What could be read out of a .lock file.</summary>
@@ -98,6 +120,12 @@ public sealed class ProfileContainer
     public bool IsLocked => Files.Any(f => f.Kind == ProfileFileKind.Lock);
 
     public bool HasDisk => Files.Any(f => f.Kind == ProfileFileKind.Disk);
+
+    /// <summary>A disk in this folder is attached by a server (works without .lock files, i.e. without Cloud Cache).</summary>
+    public bool IsDiskInUse => Files.Any(f => f.Use == DiskUse.InUse);
+
+    /// <summary>Locked (.lock file) or disk attached.</summary>
+    public bool IsInUse => IsLocked || IsDiskInUse;
 
     public long DiskSize => Disks.Sum(d => d.Size);
 
@@ -163,6 +191,44 @@ public sealed class UserRecord
 
     public bool IsLocked => Containers.Any(c => c.IsLocked);
 
+    /// <summary>One of the user's disks is attached by a server.</summary>
+    public bool IsDiskInUse => Containers.Any(c => c.IsDiskInUse);
+
+    /// <summary>The user's sessions found on the configured session hosts.</summary>
+    public List<UserSession> Sessions { get; set; } = new();
+
+    /// <summary>True once the session hosts have been asked about this user.</summary>
+    public bool SessionsChecked { get; set; }
+
+    public bool IsLoggedOn => Sessions.Count > 0;
+
+    /// <summary>Short names of the session hosts the user is logged on to.</summary>
+    public IEnumerable<string> SessionServers =>
+        Sessions.Select(s => s.ShortServer).Distinct(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// A disk is attached but the user has no session on any session host that was checked: either
+    /// they're on a host that isn't in the list (or couldn't be asked), or the file server still
+    /// holds an orphaned handle on the disk - a common cause of "profile in use" logon failures.
+    /// </summary>
+    public bool InUseWithoutSession => SessionsChecked && IsDiskInUse && !IsLoggedOn;
+
+    /// <summary>Names the user could appear under in a session list (folder name and AD sAMAccountName).</summary>
+    public IReadOnlyCollection<string> LogonNames
+    {
+        get
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { UserName };
+            if (SamAccountName is { } sam)
+            {
+                names.Add(sam);
+            }
+
+            names.RemoveWhere(string.IsNullOrWhiteSpace);
+            return names;
+        }
+    }
+
     public bool IsOrphaned => Directory.State == DirectoryLookupState.NotFound;
 
     public bool IsDisabled => Directory.Enabled == false;
@@ -202,7 +268,7 @@ public sealed class UserRecord
     /// </summary>
     public IEnumerable<ProfileContainer> UnlockedWhileOthersLocked =>
         ActiveContainers.Any(c => c.IsLocked)
-            ? ActiveContainers.Where(c => !c.IsLocked && c.HasDisk)
+            ? ActiveContainers.Where(c => !c.IsLocked && !c.IsDiskInUse && c.HasDisk)
             : Enumerable.Empty<ProfileContainer>();
 
     /// <summary>A description of what is wrong with this user's locks, or null if they are consistent.</summary>
@@ -243,11 +309,26 @@ public sealed class UserRecord
     public long TotalDiskSize => Containers.Sum(c => c.DiskSize + c.OldDiskSize);
 }
 
+/// <summary>A user's session on a session host.</summary>
+public sealed record UserSession(string Server, RemoteSession Session)
+{
+    public string ShortServer => Server.Split('.')[0];
+}
+
+/// <summary>What one session host said when asked for its sessions.</summary>
+public sealed record SessionHostResult(string Server, SessionQueryResult Result);
+
 public sealed class ScanResult
 {
     public required IReadOnlyList<StorageLocation> Locations { get; init; }
 
     public required List<UserRecord> Users { get; init; }
+
+    /// <summary>The session hosts asked during the scan (empty when none are configured).</summary>
+    public List<SessionHostResult> SessionHosts { get; } = new();
+
+    /// <summary>True when session hosts were configured and asked.</summary>
+    public bool SessionsChecked { get; set; }
 
     public List<string> Errors { get; } = new();
 

@@ -22,6 +22,16 @@ internal sealed class LocationsDialog : Form
     private readonly Label[] labels = new Label[4];
     private readonly TextBox[] boxes = new TextBox[4];
     private readonly Button[] browse = new Button[4];
+    private readonly CheckBox chkDiskInUse = new() { Text = "Check whether profile disks are in use (finds logged-on users without .lock files, e.g. when Cloud Cache is off)", AutoSize = true };
+    private readonly Label hostsLabel = new() { Text = "Session hosts:", AutoSize = true };
+    private readonly TextBox hostsBox = new() { PlaceholderText = "Optional, e.g.  AVD-HOST-01, AVD-HOST-02   or   AVD-HOST-*" };
+    private readonly Label hostsHint = new()
+    {
+        Text = "Shows which host each user is logged on to. Separate names with commas; * finds matching computers in AD. Needs the same rights as \"quser /server:HOST\".",
+        AutoSize = false,
+        ForeColor = SystemColors.GrayText,
+    };
+
     private readonly Button btnOk = new() { Text = "OK", DialogResult = DialogResult.None };
     private readonly Button btnCancel = new() { Text = "Cancel", DialogResult = DialogResult.Cancel };
 
@@ -49,6 +59,8 @@ internal sealed class LocationsDialog : Form
             Controls.AddRange(new Control[] { labels[i], boxes[i], browse[i] });
         }
 
+        Controls.AddRange(new Control[] { chkDiskInUse, hostsLabel, hostsBox, hostsHint });
+
         btnOk.Size = btnCancel.Size = new Size(LogicalToDeviceUnits(88), LogicalToDeviceUnits(28));
         Controls.AddRange(new Control[] { btnOk, btnCancel });
 
@@ -59,6 +71,8 @@ internal sealed class LocationsDialog : Form
         boxes[1].Text = settings.OfficePath1;
         boxes[2].Text = settings.ProfilePath2;
         boxes[3].Text = settings.OfficePath2;
+        chkDiskInUse.Checked = settings.CheckDisksInUse;
+        hostsBox.Text = settings.SessionHosts;
 
         chkOffice.CheckedChanged += (_, _) => UpdateRows();
         chkCloudCache.CheckedChanged += (_, _) => UpdateRows();
@@ -92,7 +106,7 @@ internal sealed class LocationsDialog : Form
         options.Size = options.PreferredSize;
         var y = options.Bottom + gap;
 
-        var labelWidth = labels.Max(l => l.PreferredSize.Width);
+        var labelWidth = Math.Max(labels.Max(l => l.PreferredSize.Width), hostsLabel.PreferredSize.Width);
         var active = ActiveRows();
         for (var i = 0; i < 4; i++)
         {
@@ -111,6 +125,20 @@ internal sealed class LocationsDialog : Form
             box.Width = Math.Max(LogicalToDeviceUnits(120), button.Left - gap - box.Left);
             y += rowHeight + gap;
         }
+
+        // Logon detection
+        y += gap;
+        chkDiskInUse.Location = new Point(margin, y);
+        y = chkDiskInUse.Bottom + gap;
+        var hostsHeight = hostsBox.PreferredHeight;
+        hostsLabel.Location = new Point(margin, y + ((hostsHeight - hostsLabel.PreferredSize.Height) / 2));
+        hostsBox.Location = new Point(margin + labelWidth + gap, y);
+        hostsBox.Width = Math.Max(LogicalToDeviceUnits(120), width - margin - hostsBox.Left);
+        y += hostsHeight + LogicalToDeviceUnits(2);
+        hostsHint.Location = new Point(hostsBox.Left, y);
+        hostsHint.Width = hostsBox.Width;
+        hostsHint.Height = TextRenderer.MeasureText(hostsHint.Text, hostsHint.Font, new Size(hostsHint.Width, int.MaxValue), TextFormatFlags.WordBreak).Height;
+        y = hostsHint.Bottom + gap;
 
         y += gap;
         btnCancel.Location = new Point(width - margin - btnCancel.Width, y);
@@ -177,6 +205,8 @@ internal sealed class LocationsDialog : Form
         settings.OfficePath1 = boxes[1].Text.Trim();
         settings.ProfilePath2 = boxes[2].Text.Trim();
         settings.OfficePath2 = boxes[3].Text.Trim();
+        settings.CheckDisksInUse = chkDiskInUse.Checked;
+        settings.SessionHosts = string.Join(", ", Core.SessionHosts.ParseList(hostsBox.Text));
         settings.Save();
         DialogResult = DialogResult.OK;
     }

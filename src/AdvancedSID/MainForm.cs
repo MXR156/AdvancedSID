@@ -12,6 +12,7 @@ internal sealed class MainForm : Form
     private static readonly Color WarnBack = Color.FromArgb(255, 238, 196);
     private static readonly Color WarnSelectedBack = Color.FromArgb(200, 150, 40);
     private static readonly Color OkFore = Color.FromArgb(0, 110, 0);
+    private static readonly Color LoggedOnFore = Color.FromArgb(0, 70, 160);
     private static readonly Color MutedFore = Color.FromArgb(150, 150, 150);
     private static readonly Color MismatchBack = Color.FromArgb(255, 160, 60);
     private static readonly Color MismatchSelectedBack = Color.FromArgb(205, 95, 0);
@@ -34,7 +35,7 @@ internal sealed class MainForm : Form
     private readonly Button btnCancel = new() { Text = "Cancel", AutoSize = true, Enabled = false };
     private readonly Button btnExport = new() { Text = "Export CSV...", AutoSize = true, Enabled = false };
     private readonly TextBox txtFilter = new() { Width = 260, PlaceholderText = "Filter: user, name, SID, server... (Ctrl+F)" };
-    private readonly CheckBox chkLockedOnly = new() { Text = "Locked only", AutoSize = true };
+    private readonly CheckBox chkLockedOnly = new() { Text = "Locked / in use only", AutoSize = true };
     private readonly CheckBox chkProblemsOnly = new() { Text = "Orphaned / disabled only", AutoSize = true };
     private readonly CheckBox chkMismatchOnly = new() { Text = "Lock mismatches only", AutoSize = true };
     private readonly CheckBox chkOldOnly = new() { Text = "Old profiles only", AutoSize = true };
@@ -171,7 +172,7 @@ internal sealed class MainForm : Form
         filesGrid.Columns.Add(size);
         filesGrid.Columns.Add(TextColumn("Modified", "Modified", 130));
         filesGrid.Columns.Add(TextColumn("Age", "Age", 90));
-        filesGrid.Columns.Add(TextColumn("LockedBy", "Locked by", 220));
+        filesGrid.Columns.Add(TextColumn("LockedBy", "Locked by / in use", 260));
         filesGrid.Columns.Add(TextColumn("Folder", "Folder", 500));
     }
 
@@ -349,6 +350,8 @@ internal sealed class MainForm : Form
 
         SaveSettingsFromUi();
         var lookup = settings.DirectoryLookupEnabled;
+        var checkDisks = settings.CheckDisksInUse;
+        var hostEntries = SessionHosts.ParseList(settings.SessionHosts);
         scanCts = new CancellationTokenSource();
         var token = scanCts.Token;
         SetBusy(true);
@@ -374,11 +377,21 @@ internal sealed class MainForm : Form
             var scan = await Task.Run(
                 () =>
                 {
-                    var r = new ProfileScanner().Scan(locations, progress, token);
+                    var r = new ProfileScanner { CheckDisksInUse = checkDisks }.Scan(locations, progress, token);
                     if (lookup)
                     {
                         directory.ClearCache();
                         directory.LookupAll(r.Users, progress, token);
+                    }
+
+                    if (hostEntries.Count > 0)
+                    {
+                        progress.Report(new ScanProgress("Finding session hosts...", 0, 0));
+                        var hosts = SessionHosts.Resolve(hostEntries, directory.FindComputers, r.Errors);
+                        r.SessionHosts.AddRange(SessionHosts.QueryAll(hosts, RemoteSessions.Query, progress, token));
+                        SessionHosts.Assign(r.Users, r.SessionHosts);
+                        r.SessionsChecked = true;
+                        r.Errors.AddRange(SessionHostWarnings(r.SessionHosts));
                     }
 
                     return r;
@@ -386,7 +399,7 @@ internal sealed class MainForm : Form
                 token);
 
             result = scan;
-            BuildUserColumns(scan.Locations);
+            BuildUserColumns(scan);
             PopulateUsers();
             btnExport.Enabled = true;
             statusLabel.Text = $"Scanned {scan.Users.Sum(u => u.Containers.Count)} folders in {(DateTime.Now - started).TotalSeconds:0.0}s at {scan.ScannedAt:HH:mm:ss}."
@@ -408,6 +421,25 @@ internal sealed class MainForm : Form
             scanCts.Dispose();
             scanCts = null;
             SetBusy(false);
+        }
+    }
+
+    /// <summary>One warning per kind of failure, so a pool of powered-off hosts doesn't flood the list.</summary>
+    private static IEnumerable<string> SessionHostWarnings(IEnumerable<SessionHostResult> hosts) =>
+        hosts
+            .Where(h => !h.Result.Success)
+            .GroupBy(h => h.Result.Error!, StringComparer.OrdinalIgnoreCase)
+            .Select(g => $"Session hosts - {g.Key} ({g.Count()}): {string.Join(", ", g.Select(h => h.Server.Split('.')[0]))}");
+
+    /// <summary>Asks the session hosts from the last scan about one user (none if no hosts are configured).</summary>
+    private static void RefreshSessions(UserRecord user, IReadOnlyList<SessionHostResult> lastHosts, out IReadOnlyList<SessionHostResult> fresh)
+    {
+        fresh = lastHosts.Count == 0
+            ? Array.Empty<SessionHostResult>()
+            : SessionHosts.QueryAll(lastHosts.Select(h => h.Server), RemoteSessions.Query);
+        if (fresh.Count > 0)
+        {
+            SessionHosts.Assign(new[] { user }, fresh);
         }
     }
 
@@ -444,15 +476,18 @@ internal sealed class MainForm : Form
 
         var locations = result.Locations;
         var lookup = settings.DirectoryLookupEnabled;
+        var checkDisks = settings.CheckDisksInUse;
+        var hosts = result.SessionHosts.ToList();
         statusLabel.Text = $"Rescanning {user.UserName}...";
         var updated = await Task.Run(() =>
         {
-            var fresh = ProfileScanner.RescanUser(user, locations);
+            var fresh = ProfileScanner.RescanUser(user, locations, checkDisks);
             if (lookup && user.Sid is not null)
             {
                 fresh.Directory = directory.Lookup(user.Sid);
             }
 
+            RefreshSessions(fresh, hosts, out _);
             return fresh;
         });
 
@@ -490,6 +525,7 @@ internal sealed class MainForm : Form
         }
 
         var locations = result.Locations;
+        var hosts = result.SessionHosts.ToList();
         removingLocks = true;
         btnScan.Enabled = false;
         progressBar.Style = ProgressBarStyle.Marquee;
@@ -499,12 +535,18 @@ internal sealed class MainForm : Form
             statusLabel.Text = $"Checking {user.UserName}'s lock files and sessions...";
             var (fresh, targets, checks) = await Task.Run(() =>
             {
-                var current = ProfileScanner.RescanUser(user, locations);
+                // Always probe the disks here, even if the in-use check is off for scans.
+                var current = ProfileScanner.RescanUser(user, locations, checkDisksInUse: true);
                 var found = LockRemoval.FindTargets(current, onlyPaths);
-                var serverChecks = found.Count == 0
-                    ? (IReadOnlyList<ServerCheck>)Array.Empty<ServerCheck>()
-                    : LockRemoval.CheckServers(found, current, RemoteSessions.Query);
-                return (current, found, serverChecks);
+                var serverChecks = new List<ServerCheck>();
+                if (found.Count > 0)
+                {
+                    serverChecks.AddRange(LockRemoval.CheckServers(found, current, RemoteSessions.Query));
+                    RefreshSessions(current, hosts, out var freshHosts);
+                    serverChecks.AddRange(LockRemoval.SessionHostChecks(current, freshHosts, serverChecks));
+                }
+
+                return (current, found, (IReadOnlyList<ServerCheck>)serverChecks);
             });
             ReplaceUser(user, fresh);
 
@@ -530,6 +572,23 @@ internal sealed class MainForm : Form
                 return;
             }
 
+            var inUse = fresh.Containers.Where(c => c.IsDiskInUse).ToList();
+            if (inUse.Count > 0)
+            {
+                statusLabel.Text = $"{fresh.UserName}'s profile disk is in use - no locks removed.";
+                MessageBox.Show(
+                    this,
+                    $"{fresh.UserName}'s profile disk is attached by a server, so no lock files were removed:\n\n"
+                    + string.Join("\n", inUse.Select(c => $"   {c.Location.Name}:  {string.Join(", ", c.Disks.Where(d => d.Use == DiskUse.InUse).Select(d => d.Name))}"))
+                    + (fresh.IsLoggedOn ? "\n\nLogged on to: " + string.Join(", ", fresh.SessionServers) : string.Empty)
+                    + "\n\nThe user is most likely still logged on. If they aren't, the file server may still hold the"
+                    + " disk open: close it there first (Computer Management > Shared Folders > Open Files).",
+                    "Remove lock files",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Stop);
+                return;
+            }
+
             var unverified = checks.Where(c => c.Status is ServerCheckStatus.CouldNotCheck or ServerCheckStatus.NoServerName).ToList();
             var text = new StringBuilder();
             text.AppendLine($"Remove {(targets.Count == 1 ? "this lock file" : $"these {targets.Count} lock files")} for {fresh.UserName}"
@@ -543,6 +602,11 @@ internal sealed class MainForm : Form
 
             text.AppendLine();
             text.AppendLine("Session check:");
+            if (hosts.Count > 0)
+            {
+                text.AppendLine($"   OK   no session on the configured session hosts that answered ({hosts.Count} asked)");
+            }
+
             foreach (var c in checks)
             {
                 text.AppendLine(c.Status switch
@@ -581,7 +645,8 @@ internal sealed class MainForm : Form
                 logError = ex.Message;
             }
 
-            var after = await Task.Run(() => ProfileScanner.RescanUser(fresh, locations));
+            var checkDisks = settings.CheckDisksInUse;
+            var after = await Task.Run(() => ProfileScanner.RescanUser(fresh, locations, checkDisks));
             ReplaceUser(fresh, after);
 
             var deleted = outcomes.Count(o => o.Deleted);
@@ -614,13 +679,21 @@ internal sealed class MainForm : Form
 
     // ------------------------------------------------------------------ users grid
 
-    private void BuildUserColumns(IReadOnlyList<StorageLocation> locations)
+    private void BuildUserColumns(ScanResult scan)
     {
+        var locations = scan.Locations;
         usersGrid.Rows.Clear();
         usersGrid.Columns.Clear();
         locationColumns.Clear();
 
         usersGrid.Columns.Add(TextColumn("Status", "Status", 90));
+        if (scan.SessionsChecked)
+        {
+            var loggedOn = TextColumn("LoggedOn", "Logged on to", 150);
+            loggedOn.ToolTipText = "Sessions found on the configured session hosts";
+            usersGrid.Columns.Add(loggedOn);
+        }
+
         usersGrid.Columns.Add(TextColumn("User", "User (folder)", 170));
         usersGrid.Columns.Add(TextColumn("DisplayName", "Display name", 170));
         usersGrid.Columns.Add(TextColumn("Account", "AD account", 160));
@@ -649,7 +722,7 @@ internal sealed class MainForm : Form
 
         var filter = txtFilter.Text.Trim();
         return result.Users.Where(u =>
-            (!chkLockedOnly.Checked || u.IsLocked)
+            (!chkLockedOnly.Checked || u.IsLocked || u.IsDiskInUse || u.IsLoggedOn)
             && (!chkMismatchOnly.Checked || u.HasLockMismatch)
             && (!chkOldOnly.Checked || u.HasOldProfiles)
             && (!chkProblemsOnly.Checked || u.IsOrphaned || u.IsDisabled)
@@ -660,7 +733,8 @@ internal sealed class MainForm : Form
     {
         bool Has(string? s) => s?.Contains(filter, StringComparison.OrdinalIgnoreCase) == true;
         return Has(u.UserName) || Has(u.Sid) || Has(u.Directory.DisplayName) || Has(u.Directory.AccountName)
-            || u.Containers.Any(c => Has(c.FolderName) || c.Locks.Any(l => Has(l.Lock?.Server)));
+            || u.Containers.Any(c => Has(c.FolderName) || c.Locks.Any(l => Has(l.Lock?.Server)))
+            || u.Sessions.Any(s => Has(s.Server));
     }
 
     private void PopulateUsers(string? selectKey = null)
@@ -721,6 +795,18 @@ internal sealed class MainForm : Form
         {
             flags.Add("Locked");
         }
+        else if (user.InUseWithoutSession)
+        {
+            flags.Add("IN USE - NO SESSION");
+        }
+        else if (user.IsDiskInUse)
+        {
+            flags.Add("In use");
+        }
+        else if (user.IsLoggedOn)
+        {
+            flags.Add("Logged on");
+        }
 
         if (user.IsOrphaned)
         {
@@ -749,6 +835,26 @@ internal sealed class MainForm : Form
             StyleCell(statusCell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
             statusCell.ToolTipText = "Locked by: " + string.Join(", ", user.LockServers);
         }
+        else if (user.InUseWithoutSession)
+        {
+            StyleCell(statusCell, MismatchBack, MismatchSelectedBack, MismatchFore, bold: true);
+            statusCell.ToolTipText = "A profile disk is attached, but the user has no session on any of the session hosts checked.\n\n"
+                + "Either they're logged on to a host that isn't in the list (or didn't answer), or the file server is still\n"
+                + "holding the disk open after they logged off - which stops them logging on again.\n"
+                + "To clear it: on the file server, Computer Management > Shared Folders > Open Files (or Close-SmbOpenFile).";
+        }
+        else if (user.IsDiskInUse)
+        {
+            StyleCell(statusCell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
+            statusCell.ToolTipText = "A profile disk is attached by a server - the user is logged on."
+                + (user.IsLoggedOn ? "\nLogged on to: " + string.Join(", ", user.SessionServers) : string.Empty);
+        }
+        else if (user.IsLoggedOn)
+        {
+            statusCell.Style.ForeColor = LoggedOnFore;
+            statusCell.Style.Font = BoldFont;
+            statusCell.ToolTipText = "Logged on to: " + string.Join(", ", user.SessionServers);
+        }
         else if (user.IsOrphaned || user.IsDisabled)
         {
             StyleCell(statusCell, WarnBack, WarnSelectedBack, Color.FromArgb(120, 70, 0), bold: true);
@@ -765,6 +871,22 @@ internal sealed class MainForm : Form
         if (user.HasOldProfiles)
         {
             statusCell.ToolTipText = (string.IsNullOrEmpty(statusCell.ToolTipText) ? string.Empty : statusCell.ToolTipText + "\n\n") + OldSummary(user);
+        }
+
+        if (usersGrid.Columns["LoggedOn"] is { } loggedOnColumn)
+        {
+            var cell = cells[loggedOnColumn.Index];
+            cell.Value = user.IsLoggedOn
+                ? string.Join(", ", user.Sessions.Select(s => s.ShortServer + (s.Session.State == "Active" ? string.Empty : $" ({s.Session.State})")))
+                : string.Empty;
+            cell.ToolTipText = user.IsLoggedOn
+                ? string.Join("\n", user.Sessions.Select(s => $"{s.Server}:  {s.Session.Domain}\\{s.Session.UserName}, session {s.Session.SessionId}, {s.Session.State}"))
+                : "No session on the session hosts that answered.";
+            if (user.IsLoggedOn)
+            {
+                cell.Style.ForeColor = LoggedOnFore;
+                cell.Style.Font = BoldFont;
+            }
         }
 
         cells[usersGrid.Columns["User"]!.Index].Value = user.UserName;
@@ -840,6 +962,14 @@ internal sealed class MainForm : Form
             foreach (var f in c.Files)
             {
                 tip.AppendLine($"  {f.Name}   {Format.Size(f.Size)}   {Format.Time(f.LastWriteTime)}");
+                if (f.Use == DiskUse.InUse)
+                {
+                    tip.AppendLine("      IN USE - attached by a server" + (user.IsLoggedOn ? " (user logged on to " + string.Join(", ", user.SessionServers) + ")" : string.Empty));
+                }
+                else if (f.Use == DiskUse.Unknown)
+                {
+                    tip.AppendLine("      couldn't check if it's in use: " + f.UseError);
+                }
                 if (f.Lock is { } l)
                 {
                     tip.AppendLine(l.ReadError is not null
@@ -878,6 +1008,18 @@ internal sealed class MainForm : Form
             var servers = containers.SelectMany(c => c.LockServers).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             cell.Value = "LOCKED  " + string.Join(", ", servers);
             StyleCell(cell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
+        }
+        else if (containers.Any(c => c.IsDiskInUse))
+        {
+            cell.Value = "IN USE" + (user.IsLoggedOn ? "  " + string.Join(", ", user.SessionServers) : user.SessionsChecked ? "  (no session found)" : string.Empty);
+            if (user.InUseWithoutSession)
+            {
+                StyleCell(cell, MismatchBack, MismatchSelectedBack, MismatchFore, bold: true);
+            }
+            else
+            {
+                StyleCell(cell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
+            }
         }
         else if (user.UnlockedWhileOthersLocked.Any(c => containers.Contains(c)))
         {
@@ -987,6 +1129,9 @@ internal sealed class MainForm : Form
         var orphaned = users.Count(u => u.IsOrphaned);
         var disabled = users.Count(u => u.IsDisabled);
         var withOld = users.Count(u => u.HasOldProfiles);
+        var inUse = users.Count(u => u.IsDiskInUse);
+        var noSession = users.Count(u => u.InUseWithoutSession);
+        var loggedOn = users.Count(u => u.IsLoggedOn);
         var servers = users
             .SelectMany(u => u.Containers.SelectMany(c => c.LockServers))
             .GroupBy(s => s, StringComparer.OrdinalIgnoreCase)
@@ -994,9 +1139,15 @@ internal sealed class MainForm : Form
             .Select(g => $"{g.Key} ({g.Count()})")
             .ToList();
 
-        countsLabel.Text = $"{shown} of {users.Count} users  |  {locked} locked ({lockFiles} lock files)  |  {mismatched} lock mismatches  |  {orphaned} orphaned  |  {disabled} disabled  |  {withOld} with old profiles";
-        countsLabel.ForeColor = mismatched > 0 ? MismatchSelectedBack : SystemColors.ControlText;
-        countsLabel.ToolTipText = servers.Count == 0 ? "No locks." : "Locks per server:\n" + string.Join("\n", servers);
+        countsLabel.Text = $"{shown} of {users.Count} users  |  {locked} locked ({lockFiles} lock files)"
+            + (settings.CheckDisksInUse ? $"  |  {inUse} in use" : string.Empty)
+            + (result.SessionsChecked ? $"  |  {loggedOn} logged on" + (noSession > 0 ? $"  |  {noSession} in use with no session" : string.Empty) : string.Empty)
+            + $"  |  {mismatched} lock mismatches  |  {orphaned} orphaned  |  {disabled} disabled  |  {withOld} with old profiles";
+        countsLabel.ForeColor = mismatched > 0 || noSession > 0 ? MismatchSelectedBack : SystemColors.ControlText;
+        countsLabel.ToolTipText = (servers.Count == 0 ? "No locks." : "Locks per server:\n" + string.Join("\n", servers))
+            + (result.SessionsChecked
+                ? $"\n\nSession hosts: {result.SessionHosts.Count(h => h.Result.Success)} of {result.SessionHosts.Count} answered"
+                : string.Empty);
     }
 
     private void UsersDoubleClick(DataGridViewCellEventArgs e)
@@ -1055,10 +1206,21 @@ internal sealed class MainForm : Form
             usersMenu.Items.Add(new ToolStripSeparator());
         }
 
+        if (user.IsLoggedOn)
+        {
+            var sessions = new ToolStripMenuItem($"Logged on to ({user.Sessions.Count})");
+            foreach (var us in user.Sessions)
+            {
+                sessions.DropDownItems.Add(new ToolStripMenuItem($"Copy {us.Server}  (session {us.Session.SessionId}, {us.Session.State})", null, (_, _) => Shell.Copy(us.Server)));
+            }
+
+            usersMenu.Items.Add(sessions);
+        }
+
         var openAll = new ToolStripMenuItem("Open folder");
         foreach (var c in user.Containers)
         {
-            var label = $"{c.Location.Name}{(c.IsLocked ? "  [LOCKED: " + string.Join(", ", c.LockServers) + "]" : string.Empty)}  -  {c.FolderPath}";
+            var label = $"{c.Location.Name}{(c.IsLocked ? "  [LOCKED: " + string.Join(", ", c.LockServers) + "]" : c.IsDiskInUse ? "  [IN USE]" : string.Empty)}  -  {c.FolderPath}";
             openAll.DropDownItems.Add(new ToolStripMenuItem(label, null, (_, _) => Shell.OpenFolder(c.FolderPath)));
         }
 
@@ -1143,10 +1305,10 @@ internal sealed class MainForm : Form
             else if (locksOnly && !c.IsLocked && !isOld)
             {
                 // Keep a row per container so a missing lock is obvious.
-                AddFileRow(c, null, isMismatch ? "(NO LOCK FILE - but other containers are locked)" : "(no lock file)", isMismatch, false);
+                AddFileRow(c, null, isMismatch ? "(NO LOCK FILE - but other containers are locked)" : c.IsDiskInUse ? "(no lock file - disk in use)" : "(no lock file)", isMismatch, false);
             }
 
-            foreach (var f in c.Files.Where(f => !locksOnly || f.Kind == ProfileFileKind.Lock))
+            foreach (var f in c.Files.Where(f => !locksOnly || f.Kind == ProfileFileKind.Lock || f.Use == DiskUse.InUse))
             {
                 AddFileRow(c, f, null, isMismatch && f.Kind == ProfileFileKind.Disk, isOld || f.Kind == ProfileFileKind.OldDisk);
             }
@@ -1162,7 +1324,7 @@ internal sealed class MainForm : Form
             f?.Size ?? 0L,
             f is null ? string.Empty : Format.Time(f.LastWriteTime),
             f is null ? string.Empty : Format.Age(f.LastWriteTime),
-            f?.Lock is { } l ? (l.ReadError is not null ? "(unreadable: " + l.ReadError + ")" : l.Server ?? "(not found in file)") : string.Empty,
+            f?.Lock is { } l ? (l.ReadError is not null ? "(unreadable: " + l.ReadError + ")" : l.Server ?? "(not found in file)") : DiskUseText(f),
             c.FolderPath);
 
         var row = filesGrid.Rows[index];
@@ -1176,6 +1338,16 @@ internal sealed class MainForm : Form
             }
 
             row.Cells["File"].Style.Font = BoldFont;
+        }
+        else if (f?.Use == DiskUse.InUse)
+        {
+            foreach (DataGridViewCell cell in row.Cells)
+            {
+                StyleCell(cell, LockedBack, LockedSelectedBack, LockedFore, bold: false);
+                cell.ToolTipText = "This disk is attached by a server (it couldn't be opened because another computer has it open).";
+            }
+
+            row.Cells["LockedBy"].Style.Font = BoldFont;
         }
         else if (f?.Kind == ProfileFileKind.Lock)
         {
@@ -1202,6 +1374,23 @@ internal sealed class MainForm : Form
         {
             row.DefaultCellStyle.ForeColor = MutedFore;
         }
+    }
+
+    private string DiskUseText(ProfileFile? f)
+    {
+        if (f is null)
+        {
+            return string.Empty;
+        }
+
+        var owner = usersGrid.CurrentRow?.Tag as UserRecord;
+        return f.Use switch
+        {
+            DiskUse.InUse => "IN USE" + (owner is { IsLoggedOn: true } ? " - logged on to " + string.Join(", ", owner.SessionServers) : owner is { SessionsChecked: true } ? " - no session found" : string.Empty),
+            DiskUse.Unknown => "(couldn't check: " + f.UseError + ")",
+            DiskUse.Free => "not in use",
+            _ => string.Empty,
+        };
     }
 
     private void FilesGridCellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)

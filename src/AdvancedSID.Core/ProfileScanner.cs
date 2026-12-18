@@ -8,6 +8,9 @@ public sealed class ProfileScanner
     /// <summary>How many user folders to read in parallel (network shares are latency bound).</summary>
     public int MaxParallelism { get; init; } = 16;
 
+    /// <summary>Check whether each current disk is attached by a server (see <see cref="DiskProbe"/>).</summary>
+    public bool CheckDisksInUse { get; init; }
+
     public ScanResult Scan(IReadOnlyList<StorageLocation> locations, IProgress<ScanProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         var errors = new ConcurrentBag<string>();
@@ -41,7 +44,7 @@ public sealed class ProfileScanner
             new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, MaxParallelism), CancellationToken = cancellationToken },
             item =>
             {
-                var container = ScanFolder(item.Location, item.Folder);
+                var container = ScanFolder(item.Location, item.Folder, CheckDisksInUse);
                 containers.Add(container);
                 if (container.ScanError is not null)
                 {
@@ -65,7 +68,7 @@ public sealed class ProfileScanner
     }
 
     /// <summary>Reads a single user folder (also used to refresh one user after a change).</summary>
-    public static ProfileContainer ScanFolder(StorageLocation location, string folder)
+    public static ProfileContainer ScanFolder(StorageLocation location, string folder, bool checkDisksInUse = false)
     {
         var (sid, userName) = FolderNameParser.Parse(Path.GetFileName(folder));
         DateTime folderTime = default;
@@ -78,7 +81,7 @@ public sealed class ProfileScanner
             folderTime = dir.LastWriteTime;
             foreach (var file in dir.EnumerateFiles())
             {
-                files.Add(ReadFile(file));
+                files.Add(ReadFile(file, checkDisksInUse));
             }
         }
         catch (Exception ex)
@@ -106,7 +109,7 @@ public sealed class ProfileScanner
     /// Re-reads one user's folders from disk. Folders are matched on the exact SID (or on the
     /// known folder paths for users without one), so other users are never included.
     /// </summary>
-    public static UserRecord RescanUser(UserRecord user, IReadOnlyList<StorageLocation> locations)
+    public static UserRecord RescanUser(UserRecord user, IReadOnlyList<StorageLocation> locations, bool checkDisksInUse = false)
     {
         var folders = new List<ProfileContainer>();
         foreach (var location in locations)
@@ -123,12 +126,14 @@ public sealed class ProfileScanner
                 dirs = new List<string>();
             }
 
-            folders.AddRange(dirs.Select(d => ScanFolder(location, d)));
+            folders.AddRange(dirs.Select(d => ScanFolder(location, d, checkDisksInUse)));
         }
 
         var fresh = GroupByUser(folders).FirstOrDefault(u => string.Equals(u.Key, user.Key, StringComparison.OrdinalIgnoreCase))
             ?? new UserRecord { Key = user.Key, Sid = user.Sid, UserName = user.UserName };
         fresh.Directory = user.Directory;
+        fresh.Sessions = user.Sessions;
+        fresh.SessionsChecked = user.SessionsChecked;
         return fresh;
     }
 
@@ -157,7 +162,7 @@ public sealed class ProfileScanner
         return ProfileFileKind.Other;
     }
 
-    private static ProfileFile ReadFile(FileInfo file)
+    private static ProfileFile ReadFile(FileInfo file, bool checkInUse)
     {
         var kind = Classify(file.Name);
         long size = 0;
@@ -172,6 +177,7 @@ public sealed class ProfileScanner
             // Attributes unavailable (e.g. file removed mid-scan) - keep defaults.
         }
 
+        var (use, useError) = checkInUse && kind == ProfileFileKind.Disk ? DiskProbe.Check(file.FullName) : (DiskUse.NotChecked, null);
         return new ProfileFile
         {
             FullPath = file.FullName,
@@ -179,6 +185,8 @@ public sealed class ProfileScanner
             Size = size,
             LastWriteTime = modified,
             Lock = kind == ProfileFileKind.Lock ? LockFileParser.Read(file.FullName) : null,
+            Use = use,
+            UseError = useError,
         };
     }
 

@@ -21,6 +21,7 @@ see straight away:
 
 - **who** each profile folder belongs to (name, AD account, enabled / disabled / deleted),
 - **which** of their containers are locked, and **which session host** holds each lock,
+- **who is logged on, and where**, even without Cloud Cache (no `.lock` files),
 - **which** users have a lock **mismatch**, a common cause of logon failures.
 
 It only ever deletes one thing: the `.lock` files of the user you choose, when you ask it to
@@ -35,6 +36,20 @@ and confirm. It never changes, moves or deletes profile disks or anything else o
 - The server name is read straight from the FSLogix `.lock` file, so there's no need to open
   each one in Notepad.
 
+**In use / logged on, with or without Cloud Cache**
+- Without Cloud Cache, FSLogix doesn't create `.lock` files. Instead, the session host keeps
+  the VHDX open. AdvancedSID checks every profile disk and shows `IN USE` in red when a
+  server has it attached. It opens each disk read-only for a moment and never reads or
+  changes its contents.
+- Add your **session hosts** in *Configure locations* (for example `AVD-HOST-01, AVD-HOST-02`,
+  or `AVD-HOST-*` to find them all in AD). A **Logged on to** column then shows the host
+  and session state for every user, whether the host uses Cloud Cache or not.
+- **IN USE - NO SESSION** (orange): the disk is attached, but the user isn't logged on to any
+  of your session hosts. Usually the file server is still holding the disk open after they
+  logged off, which stops them logging on again. Close the open file on the file server
+  (*Computer Management > Shared Folders > Open Files*). It can also mean the user is on a
+  host that isn't in your list, or a host that didn't answer.
+
 **Lock mismatch detection**
 - When a user is logged on, *all* of their containers are locked. If some are locked and
   others aren't (for example, Office locked but User Profile not), or they're locked by
@@ -46,8 +61,9 @@ and confirm. It never changes, moves or deletes profile disks or anything else o
   lock (in the grid or the files pane) and choose **Remove this lock file...**.
 - Before anything is deleted, AdvancedSID:
   - re-reads that user's folders, so it works on what is on disk now,
-  - asks each session host named in the locks whether the user is still logged on, and
-    **refuses** if they have an active or disconnected session there,
+  - asks each session host named in the locks, and every configured session host, whether the
+    user is still logged on, and **refuses** if they have an active or disconnected session,
+  - **refuses** if any of the user's profile disks is still attached,
   - shows you exactly which files will be removed, and the session check results, for confirmation.
 - Only `.lock` files directly inside the selected user's own profile folders can be removed.
   VHDX and `.meta` files, and other users' files, are never touched.
@@ -85,7 +101,8 @@ and confirm. It never changes, moves or deletes profile disks or anything else o
 **Finding things**
 - Search by user name, display name, SID or **server name**. Type a host name to see every
   profile that host has locked.
-- Filters: *Locked only*, *Lock mismatches only*, *Old profiles only*, *Orphaned / disabled only*.
+- Search by session host name to see everyone logged on to that host.
+- Filters: *Locked / in use only*, *Lock mismatches only*, *Old profiles only*, *Orphaned / disabled only*.
 - The files pane lists every VHDX, `.lock` and `.meta` file for the selected user. Tick
   *Show lock files only* to see just the locks.
 - The status bar shows totals; hover over it for a count of locks per session host.
@@ -105,6 +122,10 @@ and confirm. It never changes, moves or deletes profile disks or anything else o
    | Cloud Cache enabled                    | User Profiles, User Profiles Cloud Cache         |
    | Both                                   | All four                                         |
 
+   To see who is logged on where, enter your **Session hosts** too (optional). Leave
+   *Check whether profile disks are in use* ticked. Without Cloud Cache, it's how logged-on
+   users are found.
+
 4. Click **OK**. The scan starts. Press **F5** to rescan at any time, and use
    **Configure locations...** to change paths later.
 
@@ -117,20 +138,24 @@ and confirm. It never changes, moves or deletes profile disks or anything else o
 |------------------------------|---------------------------------------------------------------------------|
 | `OK  2.1 GB` (green)         | Container present, not locked                                             |
 | `LOCKED  HOST` (red)         | Container locked by that session host                                     |
+| `IN USE  HOST` (red)         | Disk attached by a server (no `.lock` file); the user is logged on to HOST |
+| `IN USE  (no session found)` (orange) | Disk attached, but the user has no session on any session host checked |
 | `NOT LOCKED (mismatch)` (orange) | User's other containers are locked but this one isn't, so investigate     |
 | `No disk` (amber)            | The user's folder exists but has no VHD/VHDX in it                        |
 | `OLD  2.1 GB` (lavender)     | Only an old, renamed (`_old` / `.old`) folder in this location            |
 | `... + old`                  | The location also has old profile data alongside the current one          |
 | `-` (grey)                   | The user has no folder in this location                                   |
 
-The **Status** column summarises each user: `OK`, `Locked`, `LOCK MISMATCH`, `Orphaned`, `Disabled` and/or `Old profile`.
+The **Status** column summarises each user: `OK`, `Locked`, `In use`, `IN USE - NO SESSION`, `Logged on`, `LOCK MISMATCH`, `Orphaned`, `Disabled` and/or `Old profile`.
 
 ## Requirements
 
 - 64-bit Windows 10 / 11 or Windows Server 2016 or later.
 - Read access to the profile shares (and delete permission on them to remove locks).
-- To check sessions before removing a lock: permission to query sessions on the session hosts
-  (the same access `quser /server:HOST` needs, normally admin on the host).
+- To see who is logged on, and to check sessions before removing a lock: permission to query
+  sessions on the session hosts (the same access `quser /server:HOST` needs, normally admin on
+  the host). Hosts that are switched off (for example, by a scaling plan) are skipped after 2 seconds.
+- To check whether disks are in use: read access to the VHDX files.
 - For user details: a domain-joined machine. Without a domain, profiles and locks are still
   shown, but names can't be looked up.
 
@@ -144,6 +169,11 @@ The **Status** column summarises each user: `OK`, `Locked`, `LOCK MISMATCH`, `Or
 - **Everyone shows as Orphaned on a test PC:** the PC isn't in the same domain as the SIDs.
 - **"Could not check" when removing a lock:** the session host is offline, or you don't have
   rights to query its sessions. You can still go ahead, but only if you're sure the user is logged off.
+- **"couldn't check" next to a disk:** you don't have read access to the VHDX, so
+  AdvancedSID can't tell whether it's attached.
+- **A user shows `IN USE - NO SESSION`:** see *In use / logged on* above. Check that every
+  session host is in your list and answered (see the scan warnings), then look for the open
+  file on the file server.
 - **A lock won't delete ("in use"):** the session host still has it open, so the user is most
   likely still connected there.
 - Your locations are saved in `%APPDATA%\AdvancedSID\settings.json`.

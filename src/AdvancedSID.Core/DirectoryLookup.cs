@@ -138,6 +138,46 @@ public sealed class DirectoryLookup
         return user;
     }
 
+    /// <summary>
+    /// Enabled computer accounts whose name matches <paramref name="pattern"/> (* is a wildcard),
+    /// e.g. "AVD-HOST-*". Returns DNS host names where AD has them.
+    /// </summary>
+    public IReadOnlyList<string> FindComputers(string pattern)
+    {
+        if (!IsDomainJoined)
+        {
+            throw new InvalidOperationException("this PC is not domain joined");
+        }
+
+        var escaped = new System.Text.StringBuilder();
+        foreach (var ch in pattern)
+        {
+            escaped.Append(ch switch
+            {
+                '(' => @"\28",
+                ')' => @"\29",
+                '\\' => @"\5c",
+                '\0' => @"\00",
+                _ => ch.ToString(),
+            });
+        }
+
+        var filter = $"(&(objectCategory=computer)(name={escaped})(!(userAccountControl:1.2.840.113556.1.4.803:=2)))";
+        using var searcher = new DirectorySearcher(filter, new[] { "name", "dNSHostName" })
+        {
+            PageSize = 500,
+            SizeLimit = 5000,
+            ClientTimeout = TimeSpan.FromSeconds(30),
+        };
+        using var results = searcher.FindAll();
+        return results
+            .Cast<SearchResult>()
+            .Select(r => Get<string>(r, "dNSHostName") ?? Get<string>(r, "name"))
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Select(n => n!)
+            .ToList();
+    }
+
     private static T? Get<T>(SearchResult result, string name)
         where T : class
     {

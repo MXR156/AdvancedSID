@@ -81,7 +81,7 @@ public sealed class LockRemovalTests : IDisposable
 
         Assert.Equal(only, Assert.Single(targets).File.FullPath);
         Assert.True(Assert.Single(LockRemoval.Remove(targets, user, Locations)).Deleted);
-        Assert.Single(ScanUser(Sid).Containers.Where(c => c.IsLocked));
+        Assert.Single(ScanUser(Sid).Containers, c => c.IsLocked);
     }
 
     [Fact]

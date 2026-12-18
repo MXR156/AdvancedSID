@@ -23,6 +23,12 @@ internal sealed class AppSettings
 
     public bool LockFilesOnly { get; set; }
 
+    /// <summary>Probe each profile disk to see if a server has it attached (works without Cloud Cache / .lock files).</summary>
+    public bool CheckDisksInUse { get; set; } = true;
+
+    /// <summary>Session host names, comma separated; entries with * are looked up in AD (e.g. AVD-HOST-*).</summary>
+    public string SessionHosts { get; set; } = string.Empty;
+
     /// <summary>True once at least the User Profiles path has been set.</summary>
     [JsonIgnore]
     public bool IsConfigured => !string.IsNullOrWhiteSpace(ProfilePath1);
