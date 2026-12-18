@@ -70,6 +70,40 @@ public sealed class InUseTests : IDisposable
     }
 
     [Fact]
+    public void Probe_detects_a_writer_that_allows_sharing()
+    {
+        // Windows share-mode semantics (checked on the Windows CI runner): a host can attach the
+        // disk with a permissive share mode; it still holds write access, so the probe must fail.
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var disk = MakeContainer(profiles, Sid, "Jane.Doe", "Profile", attached: false);
+        using (new FileStream(disk, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+        {
+            Assert.Equal(DiskUse.InUse, DiskProbe.Check(disk).Use);
+        }
+
+        Assert.Equal(DiskUse.Free, DiskProbe.Check(disk).Use);
+    }
+
+    [Fact]
+    public void Probe_ignores_read_only_openers()
+    {
+        // e.g. backup or antivirus reading the file - not an attach.
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var disk = MakeContainer(profiles, Sid, "Jane.Doe", "Profile", attached: false);
+        using var reader = new FileStream(disk, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
+        Assert.Equal(DiskUse.Free, DiskProbe.Check(disk).Use);
+    }
+
+    [Fact]
     public void Probe_does_not_change_the_disk()
     {
         var disk = MakeContainer(profiles, Sid, "Jane.Doe", "Profile", attached: false);

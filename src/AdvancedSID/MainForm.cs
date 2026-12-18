@@ -1124,6 +1124,8 @@ internal sealed class MainForm : Form
 
         var users = result.Users;
         var locked = users.Count(u => u.IsLocked);
+        var lockedOrInUse = users.Count(u => u.IsLocked || u.IsDiskInUse);
+        var uncheckedDisks = users.Sum(u => u.Containers.Sum(c => c.Disks.Count(d => d.Use == DiskUse.Unknown)));
         var mismatched = users.Count(u => u.HasLockMismatch);
         var lockFiles = users.Sum(u => u.Containers.Sum(c => c.Locks.Count()));
         var orphaned = users.Count(u => u.IsOrphaned);
@@ -1139,12 +1141,13 @@ internal sealed class MainForm : Form
             .Select(g => $"{g.Key} ({g.Count()})")
             .ToList();
 
-        countsLabel.Text = $"{shown} of {users.Count} users  |  {locked} locked ({lockFiles} lock files)"
-            + (settings.CheckDisksInUse ? $"  |  {inUse} in use" : string.Empty)
+        countsLabel.Text = $"{shown} of {users.Count} users  |  {lockedOrInUse} locked / in use ({locked} with lock files, {inUse} with disks attached)"
+            + (uncheckedDisks > 0 ? $"  |  {uncheckedDisks} disks couldn't be checked" : string.Empty)
             + (result.SessionsChecked ? $"  |  {loggedOn} logged on" + (noSession > 0 ? $"  |  {noSession} in use with no session" : string.Empty) : string.Empty)
             + $"  |  {mismatched} lock mismatches  |  {orphaned} orphaned  |  {disabled} disabled  |  {withOld} with old profiles";
-        countsLabel.ForeColor = mismatched > 0 || noSession > 0 ? MismatchSelectedBack : SystemColors.ControlText;
-        countsLabel.ToolTipText = (servers.Count == 0 ? "No locks." : "Locks per server:\n" + string.Join("\n", servers))
+        countsLabel.ForeColor = mismatched > 0 || noSession > 0 || uncheckedDisks > 0 ? MismatchSelectedBack : SystemColors.ControlText;
+        countsLabel.ToolTipText = (uncheckedDisks > 0 ? $"{uncheckedDisks} disk(s) couldn't be checked for use (usually access denied) - see the files pane.\n\n" : string.Empty)
+            + (servers.Count == 0 ? "No locks." : "Locks per server:\n" + string.Join("\n", servers))
             + (result.SessionsChecked
                 ? $"\n\nSession hosts: {result.SessionHosts.Count(h => h.Result.Success)} of {result.SessionHosts.Count} answered"
                 : string.Empty);

@@ -2,10 +2,11 @@ namespace AdvancedSID.Core;
 
 /// <summary>
 /// Tells whether a profile disk is attached by a server, without needing a .lock file.
-/// When FSLogix attaches a VHD(X) straight from the share (no Cloud Cache) the session host
-/// keeps it open exclusively, so any other open fails with a sharing violation. The probe
-/// opens the file read-only, allowing everyone else full access, and closes it immediately.
-/// It never reads or writes the disk's contents.
+/// A server that has a VHD(X) attached has it open for writing. The probe opens the file for
+/// reading while refusing write access to others (FileShare.Read), so Windows rejects it with a
+/// sharing violation whenever anyone holds a write handle - whatever share mode that server used.
+/// Read-only openers (backup, antivirus, read-only attaches) don't conflict, so they aren't
+/// reported. The handle is closed immediately; the disk's contents are never read or written.
 /// </summary>
 public static class DiskProbe
 {
@@ -19,7 +20,7 @@ public static class DiskProbe
     {
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.None);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.None);
             return (DiskUse.Free, null);
         }
         catch (IOException ex) when (IsSharingViolation(ex))
