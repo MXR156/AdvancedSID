@@ -11,7 +11,7 @@ public static class CsvExporter
         sb.AppendLine(string.Join(",", new[]
         {
             "UserName", "DisplayName", "Account", "AccountStatus", "SID", "Location", "ContainerType",
-            "Folder", "Disks", "DiskSizeGB", "LastModified", "Locked", "LockServers", "LockFiles", "DiskInUse", "LoggedOnTo", "LockMismatch", "Old",
+            "Folder", "Disks", "DiskSizeGB", "LastModified", "Locked", "LockedHow", "LockServers", "LockFiles", "DiskAttached", "LoggedOnTo", "LockMismatch", "Old",
         }.Select(Escape)));
 
         foreach (var user in users)
@@ -31,7 +31,8 @@ public static class CsvExporter
                     string.Join("; ", c.Disks.Select(d => d.Name)),
                     (c.DiskSize / 1024d / 1024d / 1024d).ToString("0.00", CultureInfo.InvariantCulture),
                     c.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
-                    c.IsLocked ? "Yes" : "No",
+                    c.IsInUse ? "Yes" : "No",
+                    LockedHow(c),
                     string.Join("; ", c.Locks.Select(l => l.Lock?.Server ?? "(unknown)")),
                     string.Join("; ", c.Locks.Select(l => l.Name)),
                     DiskInUse(c),
@@ -44,6 +45,14 @@ public static class CsvExporter
 
         File.WriteAllText(path, sb.ToString(), new UTF8Encoding(true));
     }
+
+    private static string LockedHow(ProfileContainer c) => (c.IsLocked, c.IsDiskInUse) switch
+    {
+        (true, true) => "Lock file + disk attached",
+        (true, false) => "Lock file",
+        (false, true) => "Disk attached",
+        _ => string.Empty,
+    };
 
     private static string DiskInUse(ProfileContainer c)
     {

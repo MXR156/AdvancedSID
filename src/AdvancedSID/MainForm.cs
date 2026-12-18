@@ -35,7 +35,7 @@ internal sealed class MainForm : Form
     private readonly Button btnCancel = new() { Text = "Cancel", AutoSize = true, Enabled = false };
     private readonly Button btnExport = new() { Text = "Export CSV...", AutoSize = true, Enabled = false };
     private readonly TextBox txtFilter = new() { Width = 260, PlaceholderText = "Filter: user, name, SID, server... (Ctrl+F)" };
-    private readonly CheckBox chkLockedOnly = new() { Text = "Locked / in use only", AutoSize = true };
+    private readonly CheckBox chkLockedOnly = new() { Text = "Locked only", AutoSize = true };
     private readonly CheckBox chkProblemsOnly = new() { Text = "Orphaned / disabled only", AutoSize = true };
     private readonly CheckBox chkMismatchOnly = new() { Text = "Lock mismatches only", AutoSize = true };
     private readonly CheckBox chkOldOnly = new() { Text = "Old profiles only", AutoSize = true };
@@ -172,7 +172,7 @@ internal sealed class MainForm : Form
         filesGrid.Columns.Add(size);
         filesGrid.Columns.Add(TextColumn("Modified", "Modified", 130));
         filesGrid.Columns.Add(TextColumn("Age", "Age", 90));
-        filesGrid.Columns.Add(TextColumn("LockedBy", "Locked by / in use", 260));
+        filesGrid.Columns.Add(TextColumn("LockedBy", "Locked by", 260));
         filesGrid.Columns.Add(TextColumn("Folder", "Folder", 500));
     }
 
@@ -387,7 +387,12 @@ internal sealed class MainForm : Form
                     if (hostEntries.Count > 0)
                     {
                         progress.Report(new ScanProgress("Finding session hosts...", 0, 0));
-                        var hosts = SessionHosts.Resolve(hostEntries, directory.FindComputers, r.Errors);
+                        // Also ask the servers named in lock files, so stale Cloud Cache locks can be told apart.
+                        var lockServers = r.Users
+                            .SelectMany(u => u.Containers.SelectMany(c => c.Locks.Select(l => l.Lock?.Server)))
+                            .Where(s => !string.IsNullOrWhiteSpace(s))
+                            .Select(s => s!);
+                        var hosts = SessionHosts.Resolve(hostEntries.Concat(lockServers), directory.FindComputers, r.Errors);
                         r.SessionHosts.AddRange(SessionHosts.QueryAll(hosts, RemoteSessions.Query, progress, token));
                         SessionHosts.Assign(r.Users, r.SessionHosts);
                         r.SessionsChecked = true;
@@ -575,7 +580,7 @@ internal sealed class MainForm : Form
             var inUse = fresh.Containers.Where(c => c.IsDiskInUse).ToList();
             if (inUse.Count > 0)
             {
-                statusLabel.Text = $"{fresh.UserName}'s profile disk is in use - no locks removed.";
+                statusLabel.Text = $"{fresh.UserName}'s profile disk is attached - no locks removed.";
                 MessageBox.Show(
                     this,
                     $"{fresh.UserName}'s profile disk is attached by a server, so no lock files were removed:\n\n"
@@ -722,7 +727,7 @@ internal sealed class MainForm : Form
 
         var filter = txtFilter.Text.Trim();
         return result.Users.Where(u =>
-            (!chkLockedOnly.Checked || u.IsLocked || u.IsDiskInUse || u.IsLoggedOn)
+            (!chkLockedOnly.Checked || u.IsInUse)
             && (!chkMismatchOnly.Checked || u.HasLockMismatch)
             && (!chkOldOnly.Checked || u.HasOldProfiles)
             && (!chkProblemsOnly.Checked || u.IsOrphaned || u.IsDisabled)
@@ -791,17 +796,13 @@ internal sealed class MainForm : Form
         {
             flags.Add("LOCK MISMATCH");
         }
-        else if (user.IsLocked)
+        else if (user.LockedWithoutSession)
+        {
+            flags.Add("LOCKED - NO SESSION");
+        }
+        else if (user.IsInUse)
         {
             flags.Add("Locked");
-        }
-        else if (user.InUseWithoutSession)
-        {
-            flags.Add("IN USE - NO SESSION");
-        }
-        else if (user.IsDiskInUse)
-        {
-            flags.Add("In use");
         }
         else if (user.IsLoggedOn)
         {
@@ -830,24 +831,19 @@ internal sealed class MainForm : Form
             statusCell.ToolTipText = "Lock mismatch - this will likely cause a logon problem.\n\n" + user.LockMismatch
                 + "\n\nWhen a user is logged on, ALL of their containers are locked.";
         }
-        else if (user.IsLocked)
-        {
-            StyleCell(statusCell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
-            statusCell.ToolTipText = "Locked by: " + string.Join(", ", user.LockServers);
-        }
-        else if (user.InUseWithoutSession)
+        else if (user.LockedWithoutSession)
         {
             StyleCell(statusCell, MismatchBack, MismatchSelectedBack, MismatchFore, bold: true);
-            statusCell.ToolTipText = "A profile disk is attached, but the user has no session on any of the session hosts checked.\n\n"
-                + "Either they're logged on to a host that isn't in the list (or didn't answer), or the file server is still\n"
-                + "holding the disk open after they logged off - which stops them logging on again.\n"
-                + "To clear it: on the file server, Computer Management > Shared Folders > Open Files (or Close-SmbOpenFile).";
+            statusCell.ToolTipText = LockSummary(user) + "\n\nBut the user has no session on any of the session hosts checked.\n"
+                + "Either they're logged on to a host that isn't in the list (or didn't answer), or the lock is left over:\n"
+                + "  - a stale .lock file (Cloud Cache) - can be removed here once you're sure they're logged off, or\n"
+                + "  - the file server still holding the disk open after logoff - close it on the file server\n"
+                + "    (Computer Management > Shared Folders > Open Files, or Close-SmbOpenFile).";
         }
-        else if (user.IsDiskInUse)
+        else if (user.IsInUse)
         {
             StyleCell(statusCell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
-            statusCell.ToolTipText = "A profile disk is attached by a server - the user is logged on."
-                + (user.IsLoggedOn ? "\nLogged on to: " + string.Join(", ", user.SessionServers) : string.Empty);
+            statusCell.ToolTipText = LockSummary(user);
         }
         else if (user.IsLoggedOn)
         {
@@ -916,6 +912,46 @@ internal sealed class MainForm : Form
         cells[usersGrid.Columns["Sid"]!.Index].Value = user.Sid ?? "(no SID in folder name)";
     }
 
+    /// <summary>How the user's profile is locked, for tooltips.</summary>
+    private static string LockSummary(UserRecord user)
+    {
+        var lines = new List<string> { "LOCKED - the profile is in use, don't work on it." };
+        if (user.IsLocked)
+        {
+            lines.Add("Lock files (Cloud Cache), held by: " + string.Join(", ", user.LockServers));
+        }
+
+        if (user.IsDiskInUse)
+        {
+            lines.Add("Disk attached by a server: " + string.Join(", ", user.Containers.Where(c => c.IsDiskInUse).Select(c => c.Location.Name)));
+        }
+
+        if (user.IsLoggedOn)
+        {
+            lines.Add("Logged on to: " + string.Join(", ", user.Sessions.Select(s => $"{s.ShortServer} ({s.Session.State})")));
+        }
+
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>Who holds the lock on these containers: lock-file servers, else the hosts the user is logged on to.</summary>
+    private static string LockHolders(UserRecord user, IReadOnlyCollection<ProfileContainer> containers)
+    {
+        var servers = containers.Where(c => c.IsLocked).SelectMany(c => c.LockServers).ToList();
+        if (containers.Any(c => c.IsDiskInUse) && user.IsLoggedOn)
+        {
+            servers.AddRange(user.SessionServers);
+        }
+
+        servers = servers.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (servers.Count > 0)
+        {
+            return string.Join(", ", servers);
+        }
+
+        return user.SessionsChecked ? "(no session found)" : "(disk attached)";
+    }
+
     private static string OldSummary(UserRecord user)
     {
         var lines = new List<string> { "Old profiles (ignored by the lock mismatch check):" };
@@ -964,11 +1000,11 @@ internal sealed class MainForm : Form
                 tip.AppendLine($"  {f.Name}   {Format.Size(f.Size)}   {Format.Time(f.LastWriteTime)}");
                 if (f.Use == DiskUse.InUse)
                 {
-                    tip.AppendLine("      IN USE - attached by a server" + (user.IsLoggedOn ? " (user logged on to " + string.Join(", ", user.SessionServers) + ")" : string.Empty));
+                    tip.AppendLine("      LOCKED - disk attached by a server" + (user.IsLoggedOn ? " (user logged on to " + string.Join(", ", user.SessionServers) + ")" : string.Empty));
                 }
                 else if (f.Use == DiskUse.Unknown)
                 {
-                    tip.AppendLine("      couldn't check if it's in use: " + f.UseError);
+                    tip.AppendLine("      couldn't check if it's attached: " + f.UseError);
                 }
                 if (f.Lock is { } l)
                 {
@@ -989,9 +1025,9 @@ internal sealed class MainForm : Form
         if (containers.Count == 0)
         {
             // Only an old, renamed-out-of-the-way folder here.
-            if (old.Any(c => c.IsLocked))
+            if (old.Any(c => c.IsInUse))
             {
-                cell.Value = "LOCKED (old)  " + string.Join(", ", old.SelectMany(c => c.LockServers).Distinct(StringComparer.OrdinalIgnoreCase));
+                cell.Value = "LOCKED (old)  " + LockHolders(user, old);
                 StyleCell(cell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
             }
             else
@@ -1003,16 +1039,10 @@ internal sealed class MainForm : Form
             return;
         }
 
-        if (containers.Any(c => c.IsLocked))
+        if (containers.Any(c => c.IsInUse))
         {
-            var servers = containers.SelectMany(c => c.LockServers).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            cell.Value = "LOCKED  " + string.Join(", ", servers);
-            StyleCell(cell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
-        }
-        else if (containers.Any(c => c.IsDiskInUse))
-        {
-            cell.Value = "IN USE" + (user.IsLoggedOn ? "  " + string.Join(", ", user.SessionServers) : user.SessionsChecked ? "  (no session found)" : string.Empty);
-            if (user.InUseWithoutSession)
+            cell.Value = "LOCKED  " + LockHolders(user, containers);
+            if (user.LockedWithoutSession)
             {
                 StyleCell(cell, MismatchBack, MismatchSelectedBack, MismatchFore, bold: true);
             }
@@ -1020,6 +1050,13 @@ internal sealed class MainForm : Form
             {
                 StyleCell(cell, LockedBack, LockedSelectedBack, LockedFore, bold: true);
             }
+
+            var how = string.Join(" + ", new[]
+            {
+                containers.Any(c => c.IsLocked) ? "lock file (Cloud Cache)" : null,
+                containers.Any(c => c.IsDiskInUse) ? "disk attached by a server" : null,
+            }.Where(h => h is not null));
+            cell.ToolTipText = $"LOCKED by {how}.\n\n" + cell.ToolTipText;
         }
         else if (user.UnlockedWhileOthersLocked.Any(c => containers.Contains(c)))
         {
@@ -1124,7 +1161,7 @@ internal sealed class MainForm : Form
 
         var users = result.Users;
         var locked = users.Count(u => u.IsLocked);
-        var lockedOrInUse = users.Count(u => u.IsLocked || u.IsDiskInUse);
+        var lockedAny = users.Count(u => u.IsInUse);
         var uncheckedDisks = users.Sum(u => u.Containers.Sum(c => c.Disks.Count(d => d.Use == DiskUse.Unknown)));
         var mismatched = users.Count(u => u.HasLockMismatch);
         var lockFiles = users.Sum(u => u.Containers.Sum(c => c.Locks.Count()));
@@ -1132,7 +1169,7 @@ internal sealed class MainForm : Form
         var disabled = users.Count(u => u.IsDisabled);
         var withOld = users.Count(u => u.HasOldProfiles);
         var inUse = users.Count(u => u.IsDiskInUse);
-        var noSession = users.Count(u => u.InUseWithoutSession);
+        var noSession = users.Count(u => u.LockedWithoutSession);
         var loggedOn = users.Count(u => u.IsLoggedOn);
         var servers = users
             .SelectMany(u => u.Containers.SelectMany(c => c.LockServers))
@@ -1141,9 +1178,9 @@ internal sealed class MainForm : Form
             .Select(g => $"{g.Key} ({g.Count()})")
             .ToList();
 
-        countsLabel.Text = $"{shown} of {users.Count} users  |  {lockedOrInUse} locked / in use ({locked} with lock files, {inUse} with disks attached)"
+        countsLabel.Text = $"{shown} of {users.Count} users  |  {lockedAny} locked ({locked} by lock file, {inUse} by attached disk)"
             + (uncheckedDisks > 0 ? $"  |  {uncheckedDisks} disks couldn't be checked" : string.Empty)
-            + (result.SessionsChecked ? $"  |  {loggedOn} logged on" + (noSession > 0 ? $"  |  {noSession} in use with no session" : string.Empty) : string.Empty)
+            + (result.SessionsChecked ? $"  |  {loggedOn} logged on" + (noSession > 0 ? $"  |  {noSession} locked with no session" : string.Empty) : string.Empty)
             + $"  |  {mismatched} lock mismatches  |  {orphaned} orphaned  |  {disabled} disabled  |  {withOld} with old profiles";
         countsLabel.ForeColor = mismatched > 0 || noSession > 0 || uncheckedDisks > 0 ? MismatchSelectedBack : SystemColors.ControlText;
         countsLabel.ToolTipText = (uncheckedDisks > 0 ? $"{uncheckedDisks} disk(s) couldn't be checked for use (usually access denied) - see the files pane.\n\n" : string.Empty)
@@ -1223,7 +1260,7 @@ internal sealed class MainForm : Form
         var openAll = new ToolStripMenuItem("Open folder");
         foreach (var c in user.Containers)
         {
-            var label = $"{c.Location.Name}{(c.IsLocked ? "  [LOCKED: " + string.Join(", ", c.LockServers) + "]" : c.IsDiskInUse ? "  [IN USE]" : string.Empty)}  -  {c.FolderPath}";
+            var label = $"{c.Location.Name}{(c.IsLocked ? "  [LOCKED: " + string.Join(", ", c.LockServers) + "]" : c.IsDiskInUse ? "  [LOCKED: disk attached]" : string.Empty)}  -  {c.FolderPath}";
             openAll.DropDownItems.Add(new ToolStripMenuItem(label, null, (_, _) => Shell.OpenFolder(c.FolderPath)));
         }
 
@@ -1308,7 +1345,7 @@ internal sealed class MainForm : Form
             else if (locksOnly && !c.IsLocked && !isOld)
             {
                 // Keep a row per container so a missing lock is obvious.
-                AddFileRow(c, null, isMismatch ? "(NO LOCK FILE - but other containers are locked)" : c.IsDiskInUse ? "(no lock file - disk in use)" : "(no lock file)", isMismatch, false);
+                AddFileRow(c, null, isMismatch ? "(NO LOCK FILE - but other containers are locked)" : c.IsDiskInUse ? "(no lock file - but the disk is attached, so LOCKED)" : "(no lock file)", isMismatch, false);
             }
 
             foreach (var f in c.Files.Where(f => !locksOnly || f.Kind == ProfileFileKind.Lock || f.Use == DiskUse.InUse))
@@ -1347,7 +1384,7 @@ internal sealed class MainForm : Form
             foreach (DataGridViewCell cell in row.Cells)
             {
                 StyleCell(cell, LockedBack, LockedSelectedBack, LockedFore, bold: false);
-                cell.ToolTipText = "This disk is attached by a server (it couldn't be opened because another computer has it open).";
+                cell.ToolTipText = "LOCKED - this disk is attached by a server (another computer has it open for writing).";
             }
 
             row.Cells["LockedBy"].Style.Font = BoldFont;
@@ -1389,9 +1426,9 @@ internal sealed class MainForm : Form
         var owner = usersGrid.CurrentRow?.Tag as UserRecord;
         return f.Use switch
         {
-            DiskUse.InUse => "IN USE" + (owner is { IsLoggedOn: true } ? " - logged on to " + string.Join(", ", owner.SessionServers) : owner is { SessionsChecked: true } ? " - no session found" : string.Empty),
+            DiskUse.InUse => "LOCKED (disk attached)" + (owner is { IsLoggedOn: true } ? " - logged on to " + string.Join(", ", owner.SessionServers) : owner is { SessionsChecked: true } ? " - no session found" : string.Empty),
             DiskUse.Unknown => "(couldn't check: " + f.UseError + ")",
-            DiskUse.Free => "not in use",
+            DiskUse.Free => "not attached",
             _ => string.Empty,
         };
     }

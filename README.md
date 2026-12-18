@@ -36,17 +36,21 @@ and confirm. It never changes, moves or deletes profile disks or anything else o
 - The server name is read straight from the FSLogix `.lock` file, so there's no need to open
   each one in Notepad.
 
-**In use / logged on, with or without Cloud Cache**
-- Without Cloud Cache, FSLogix doesn't create `.lock` files. Instead, the session host keeps
-  the VHDX open. AdvancedSID checks every profile disk and shows `IN USE` in red when a
-  server has it attached. It opens each disk read-only for a moment and never reads or
-  changes its contents.
+**Locked means locked, with or without Cloud Cache**
+- A profile shows **LOCKED** if it's in use in *any* way: a Cloud Cache `.lock` file, or the
+  VHDX attached by a server. Without Cloud Cache, FSLogix doesn't create `.lock` files.
+  Instead, the session host keeps the VHDX open, so AdvancedSID checks every profile disk
+  too. If it says LOCKED, don't work on that profile. Hover over the cell to see how it's
+  locked.
+- The disk check opens each VHDX for reading for a split second, while refusing other
+  writers, and never reads or changes its contents.
 - Add your **session hosts** in *Configure locations* (for example `AVD-HOST-01, AVD-HOST-02`,
   or `AVD-HOST-*` to find them all in AD). A **Logged on to** column then shows the host
   and session state for every user, whether the host uses Cloud Cache or not.
-- **IN USE - NO SESSION** (orange): the disk is attached, but the user isn't logged on to any
-  of your session hosts. Usually the file server is still holding the disk open after they
-  logged off, which stops them logging on again. Close the open file on the file server
+- **LOCKED - NO SESSION** (orange): the profile is locked, but the user isn't logged on to
+  any of your session hosts, or to the server named in the lock file. The lock is probably
+  left over: either a stale `.lock` file, which you can remove here, or the file server still
+  holding the disk open after logoff. In that case, close the open file on the file server
   (*Computer Management > Shared Folders > Open Files*). It can also mean the user is on a
   host that isn't in your list, or a host that didn't answer.
 
@@ -102,7 +106,7 @@ and confirm. It never changes, moves or deletes profile disks or anything else o
 - Search by user name, display name, SID or **server name**. Type a host name to see every
   profile that host has locked.
 - Search by session host name to see everyone logged on to that host.
-- Filters: *Locked / in use only*, *Lock mismatches only*, *Old profiles only*, *Orphaned / disabled only*.
+- Filters: *Locked only*, *Lock mismatches only*, *Old profiles only*, *Orphaned / disabled only*.
 - The files pane lists every VHDX, `.lock` and `.meta` file for the selected user. Tick
   *Show lock files only* to see just the locks.
 - The status bar shows totals; hover over it for a count of locks per session host.
@@ -137,16 +141,16 @@ and confirm. It never changes, moves or deletes profile disks or anything else o
 | Cell                         | Meaning                                                                   |
 |------------------------------|---------------------------------------------------------------------------|
 | `OK  2.1 GB` (green)         | Container present, not locked                                             |
-| `LOCKED  HOST` (red)         | Container locked by that session host                                     |
-| `IN USE  HOST` (red)         | Disk attached by a server (no `.lock` file); the user is logged on to HOST |
-| `IN USE  (no session found)` (orange) | Disk attached, but the user has no session on any session host checked |
+| `LOCKED  HOST` (red)         | Container locked (lock file or attached disk) by that session host        |
+| `LOCKED  (disk attached)` (red) | Disk attached by a server; add your session hosts to see which one     |
+| `LOCKED  ...` (orange)       | Locked, but the user has no session on any session host checked          |
 | `NOT LOCKED (mismatch)` (orange) | User's other containers are locked but this one isn't, so investigate     |
 | `No disk` (amber)            | The user's folder exists but has no VHD/VHDX in it                        |
 | `OLD  2.1 GB` (lavender)     | Only an old, renamed (`_old` / `.old`) folder in this location            |
 | `... + old`                  | The location also has old profile data alongside the current one          |
 | `-` (grey)                   | The user has no folder in this location                                   |
 
-The **Status** column summarises each user: `OK`, `Locked`, `In use`, `IN USE - NO SESSION`, `Logged on`, `LOCK MISMATCH`, `Orphaned`, `Disabled` and/or `Old profile`.
+The **Status** column summarises each user: `OK`, `Locked`, `LOCKED - NO SESSION`, `Logged on`, `LOCK MISMATCH`, `Orphaned`, `Disabled` and/or `Old profile`.
 
 ## Requirements
 
@@ -171,7 +175,7 @@ The **Status** column summarises each user: `OK`, `Locked`, `In use`, `IN USE - 
   rights to query its sessions. You can still go ahead, but only if you're sure the user is logged off.
 - **"couldn't check" next to a disk:** you don't have read access to the VHDX, so
   AdvancedSID can't tell whether it's attached.
-- **A user shows `IN USE - NO SESSION`:** see *In use / logged on* above. Check that every
+- **A user shows `LOCKED - NO SESSION`:** see *Locked means locked* above. Check that every
   session host is in your list and answered (see the scan warnings), then look for the open
   file on the file server.
 - **A lock won't delete ("in use"):** the session host still has it open, so the user is most

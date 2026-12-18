@@ -194,6 +194,12 @@ public sealed class UserRecord
     /// <summary>One of the user's disks is attached by a server.</summary>
     public bool IsDiskInUse => Containers.Any(c => c.IsDiskInUse);
 
+    /// <summary>
+    /// The profile is locked in some way - a Cloud Cache .lock file, or a disk attached by a server.
+    /// Either way it's in use, so it must not be worked on.
+    /// </summary>
+    public bool IsInUse => Containers.Any(c => c.IsInUse);
+
     /// <summary>The user's sessions found on the configured session hosts.</summary>
     public List<UserSession> Sessions { get; set; } = new();
 
@@ -207,11 +213,12 @@ public sealed class UserRecord
         Sessions.Select(s => s.ShortServer).Distinct(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// A disk is attached but the user has no session on any session host that was checked: either
-    /// they're on a host that isn't in the list (or couldn't be asked), or the file server still
-    /// holds an orphaned handle on the disk - a common cause of "profile in use" logon failures.
+    /// The profile is locked (lock file or attached disk) but the user has no session on any
+    /// session host that was checked: either they're on a host that isn't in the list (or couldn't
+    /// be asked), or the lock is left over - a stale .lock file, or the file server still holding
+    /// the disk open after logoff. A common cause of "profile in use" logon failures.
     /// </summary>
-    public bool InUseWithoutSession => SessionsChecked && IsDiskInUse && !IsLoggedOn;
+    public bool LockedWithoutSession => SessionsChecked && IsInUse && !IsLoggedOn;
 
     /// <summary>Names the user could appear under in a session list (folder name and AD sAMAccountName).</summary>
     public IReadOnlyCollection<string> LogonNames

@@ -256,7 +256,7 @@ public sealed class InUseTests : IDisposable
         Assert.Equal("HOST-1", janeSession.ShortServer);
         Assert.Equal(2, janeSession.Session.SessionId);
         Assert.Equal(new[] { "HOST-2" }, john.SessionServers);
-        Assert.False(jane.InUseWithoutSession);
+        Assert.False(jane.LockedWithoutSession);
     }
 
     [Fact]
@@ -264,13 +264,37 @@ public sealed class InUseTests : IDisposable
     {
         MakeContainer(profiles, Sid, "Jane.Doe", "Profile", attached: true);
         var jane = Scan().Users.Single();
-        Assert.False(jane.InUseWithoutSession); // hosts not checked yet
+        Assert.False(jane.LockedWithoutSession); // hosts not checked yet
 
         SessionHosts.Assign(new[] { jane }, new[] { Host("HOST-1", new RemoteSession(4, "Someone.Else", "CONTOSO", "Active")) });
 
         Assert.True(jane.SessionsChecked);
         Assert.False(jane.IsLoggedOn);
-        Assert.True(jane.InUseWithoutSession);
+        Assert.True(jane.LockedWithoutSession);
+    }
+
+    [Fact]
+    public void Locked_means_lock_file_or_attached_disk()
+    {
+        MakeContainer(profiles, Sid, "Jane.Doe", "Profile", attached: false, lockServer: "HOST-1"); // Cloud Cache lock only
+        MakeContainer(profiles, OtherSid, "John.Smith", "Profile", attached: true);                // attached only
+        MakeContainer(profiles, "S-1-5-21-1111111111-2222222222-3333333333-2003", "Free.User", "Profile", attached: false);
+        var users = Scan().Users;
+
+        Assert.True(users.Single(u => u.Sid == Sid).IsInUse);
+        Assert.True(users.Single(u => u.Sid == OtherSid).IsInUse);
+        Assert.False(users.Single(u => u.UserName == "Free.User").IsInUse);
+    }
+
+    [Fact]
+    public void Stale_lock_file_with_no_session_is_flagged()
+    {
+        MakeContainer(profiles, Sid, "Jane.Doe", "Profile", attached: false, lockServer: "HOST-1.contoso.local");
+        var jane = Scan().Users.Single();
+
+        SessionHosts.Assign(new[] { jane }, new[] { Host("HOST-1.contoso.local") });
+
+        Assert.True(jane.LockedWithoutSession);
     }
 
     [Fact]
