@@ -12,7 +12,7 @@
     <RootNamespace>AdvancedSID</RootNamespace>
     <Product>AdvancedSID</Product>
     <Description>FSLogix / UPD profile share browser - maps SIDs to users and shows container locks.</Description>
-    <Version>0.1.4</Version>
+    <Version>0.1.5</Version>
     <ApplicationIcon>Resources\AdvancedSID.ico</ApplicationIcon>
   </PropertyGroup>
 

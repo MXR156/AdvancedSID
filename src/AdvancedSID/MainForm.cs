@@ -356,7 +356,7 @@ internal sealed class MainForm : Form
         var token = scanCts.Token;
         SetBusy(true);
 
-        var progress = new Progress<ScanProgress>(p =>
+        IProgress<ScanProgress> progress = new Progress<ScanProgress>(p =>
         {
             statusLabel.Text = p.Message;
             if (p.Total > 0)
